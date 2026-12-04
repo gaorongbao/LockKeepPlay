@@ -1,0 +1,13 @@
+[versions]
+agp = "9.4.1"
+kotlin = "2.4.10"
+libxposed = "102.0.0"
+hiddenApiBypass = "6.1"
+
+[libraries]
+hiddenapibypass = { module = "org.lsposed.hiddenapibypass:hiddenapibypass", version.ref = "hiddenApiBypass" }
+libxposed-api = { module = "io.github.libxposed:api", version.ref = "libxposed" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
