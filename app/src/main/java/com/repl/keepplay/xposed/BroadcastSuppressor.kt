@@ -6,6 +6,8 @@ import com.repl.keepplay.lightopen.FreeformExclusions
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -58,6 +60,20 @@ import java.util.concurrent.ConcurrentHashMap
  *   不在映射表里）——旧实现只查 `thisObject`，走投递钩子时取不到包名 → 永不拦截；
  * - ordered 判定：旧实现「任一 Boolean 为真即放行」，会把 `assumeDelivered` 等后续布尔位
  *   误当成 ordered → 抑制被静默跳过。改为只取 Intent 之后的第一个 Boolean。
+ *
+ * ## 第七版修复（v1.0.1：threadPkgMap 泄漏 system_server BinderProxy，20h 必崩）
+ *
+ * 旧实现的映射表是**静态强引用 ConcurrentHashMap**，key 含 native BinderProxy，只 put 不
+ * remove：每个曾注册过广播接收者的进程（~981 个、频繁生灭）都在表里沉淀一个「指向死节点、
+ * GC 永不回收」的代理（真机实测净增 ~1300 条/小时），约 20 小时撑满 AOSP ProxyMap 上限
+ * （~2.6 万）→ `BinderProxyMapSizeException` → system_server 软重启（真机 7.2h / 19.7h
+ * 各崩一次，dropbox 实录）。修复：
+ * 1. `threadPkgMap` 改 **WeakHashMap（synchronizedMap 包裹）** —— ReceiverList 销毁后条目
+ *    自动失效，map 规模回落到「当前存活接收者」量级，native 代理随之可回收；
+ * 2. `mapReceiverList` 的全字段反射扫描改为**按声明类型一次性解析缓存**（该构造器每次注册
+ *    接收者都走，不是冷路径）；
+ * 3. `shouldBlock` 去掉 drop/filterIsInstance 的每条广播两次 List 分配，改下标循环；
+ * 4. `BCAST_RAW` 入口探针从 2s 节流放宽到 60s（SCREEN_OFF 专属日志保持 2s）。
  */
 object BroadcastSuppressor {
 
@@ -75,8 +91,19 @@ object BroadcastSuppressor {
     /** ConfigurationContainer.inFreeformWindowingMode 字节码硬编码值（与 LockKeepVisible 同源）。 */
     private const val WINDOWING_MODE_FREEFORM = 5
 
-    /** IIntentReceiver 代理（及线程代理）→ 包名（ReceiverList 构造器填充）。 */
-    private val threadPkgMap = ConcurrentHashMap<Any, String>()
+    /**
+     * IIntentReceiver 代理（及线程代理）→ 包名（ReceiverList 构造器填充）。
+     *
+     * **key 必须是弱引用**（v1.0.1 根治 system_server BinderProxy 泄漏）：key 内含 native
+     * BinderProxy，静态强引用 map 只 put 不 remove，会把「进程已退出、binder 节点已销毁」
+     * 的代理永远钉在 ProxyMap 里（真机实测 map 单调增长 ~1300 条/小时，约 20h 撑满 AOSP
+     * 2.6 万上限 → `BinderProxyMapSizeException` → system_server 软重启）。弱 key 让
+     * ReceiverList 销毁后条目自动失效；BinderProxy 用身份哈希、存活期间稳定，满足
+     * WeakHashMap 对 key 的前提。WeakHashMap 非线程安全，而 [shouldBlock] 会在多个
+     * binder 线程并发执行，必须包 synchronizedMap。
+     */
+    private val threadPkgMap: MutableMap<Any, String> =
+        Collections.synchronizedMap(WeakHashMap<Any, String>())
 
     // ATMS 自发现（懒解析，boot classpath 类，无 ROM 变体风险）
     private var atmGetServiceM: Method? = null // ActivityTaskManager.getService()
@@ -171,22 +198,45 @@ object BroadcastSuppressor {
         }
     }
 
-    /** ReceiverList 字段扫描：IIntentReceiver 代理 → ProcessRecord 包名。 */
-    private fun mapReceiverList(list: Any?) {
-        if (list == null) return
-        var key: Any? = null
-        var pkg: String? = null
-        for (f in list.javaClass.declaredFields) {
-            val v = runCatching { f.isAccessible = true; f.get(list) }.getOrNull() ?: continue
-            if (key == null && v.javaClass.name.startsWith("android.content.IIntentReceiver")) key = v
-            if (pkg == null && v.javaClass.name == PROCESS_RECORD_CLASS) {
-                pkg = runCatching {
-                    (v.javaClass.getMethod("getApplicationInfo").invoke(v)
-                        as? android.content.pm.ApplicationInfo)?.packageName
-                }.getOrNull()
+    /** ReceiverList 每次注册接收者都会构造（高频路径）：字段/方法解析结果按类缓存一次。 */
+    private val rlScanCache = ConcurrentHashMap<Class<*>, RlScan>()
+
+    /** [ReceiverList] 的关键字段与方法（按声明类型解析，解析成本只付一次）。 */
+    private class RlScan(val receiver: Field?, val app: Field?, val appInfoM: Method?)
+
+    /** 按声明类型定位 ReceiverList.receiver / .app 与 ProcessRecord.getApplicationInfo()。 */
+    private fun resolveRlScan(cls: Class<*>): RlScan {
+        var receiver: Field? = null
+        var app: Field? = null
+        for (f in cls.declaredFields) {
+            val tn = f.type.name
+            if (receiver == null && tn.startsWith("android.content.IIntentReceiver")) {
+                runCatching { f.isAccessible = true }
+                receiver = f
+            }
+            if (app == null && tn == PROCESS_RECORD_CLASS) {
+                runCatching { f.isAccessible = true }
+                app = f
             }
         }
-        if (key != null && pkg != null) threadPkgMap[key] = pkg
+        val appInfoM = app?.let {
+            runCatching { it.type.getMethod("getApplicationInfo").apply { isAccessible = true } }.getOrNull()
+        }
+        return RlScan(receiver, app, appInfoM)
+    }
+
+    /** ReceiverList 解析：IIntentReceiver 代理 → ProcessRecord 包名（反射解析结果已缓存）。 */
+    private fun mapReceiverList(list: Any?) {
+        if (list == null) return
+        val scan = rlScanCache.computeIfAbsent(list.javaClass, ::resolveRlScan)
+        val app = scan.app ?: return
+        val key = scan.receiver?.let { f -> runCatching { f.get(list) }.getOrNull() } ?: return
+        val pkg = scan.appInfoM?.let { m ->
+            runCatching {
+                (m.invoke(app.get(list)) as? android.content.pm.ApplicationInfo)?.packageName
+            }.getOrNull()
+        } ?: return
+        threadPkgMap[key] = pkg
     }
 
     /** true = 吞掉本次投递；false = 原生继续。 */
@@ -195,14 +245,22 @@ object BroadcastSuppressor {
         if (intentIdx < 0) return false
         val intent = args[intentIdx] as Intent
         // 接收者代理取值：`scheduleRegisteredReceiver` 的 args[0] 是 IIntentReceiver 代理；
-        // `performReceive` 的 thisObject 才是（此时 thisObject 是 IApplicationThread 代理，
-        // 不在映射表里）。两路统一「先扫 args，再退回 thisObject」。
-        val key = args.firstOrNull { it != null && threadPkgMap.containsKey(it) }
-            ?: thisObj?.takeIf { threadPkgMap.containsKey(it) }
+        // `performReceive` 的 thisObject 才是。两路统一「先扫 args，再退回 thisObject」；
+        // 下标循环零分配（此方法每条广播投递都会走，v1.0.1 把 drop/filterIsInstance 去掉）。
+        var key: Any? = null
+        for (a in args) {
+            if (a != null && threadPkgMap.containsKey(a)) {
+                key = a
+                break
+            }
+        }
+        if (key == null) key = thisObj?.takeIf { threadPkgMap.containsKey(it) }
         val pkg = key?.let { threadPkgMap[it] }
-        // 入口诊断（节流）：证明 hook 活着 + 投递目标识别情况
+        // 入口诊断（节流 60s）：证明 hook 活着 + 投递目标识别情况。system_server 里每 2s
+        // 一条全量广播日志太吵（v1.0.1 起 60s），SCREEN_OFF 事件日志（BCAST_SEEN/SUPPRESS）
+        // 保持 2s 节流不动。
         val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastSeenLogAt > 2000) {
+        if (now - lastSeenLogAt > 60000) {
             lastSeenLogAt = now
             Log.i(
                 TAG, "BCAST_RAW action=${intent.action} pkg=$pkg map=${threadPkgMap.size}",
@@ -220,7 +278,16 @@ object BroadcastSuppressor {
         if (pkg == null || pkg !in want) return false
         // 有序广播不拦（断链会卡队列）；只取 Intent 之后的第一个 Boolean（即 ordered），
         // 旧实现「任一 Boolean 为真即放行」会把 assumeDelivered 等后续布尔位误当 ordered。
-        val ordered = args.drop(intentIdx + 1).filterIsInstance<Boolean>().firstOrNull() == true
+        var ordered = false
+        var i = intentIdx + 1
+        while (i < args.size) {
+            val v = args[i]
+            if (v is Boolean) {
+                ordered = v
+                break
+            }
+            i++
+        }
         if (ordered) return false
         if (now - lastSuppressLogAt > 2000) {
             lastSuppressLogAt = now
