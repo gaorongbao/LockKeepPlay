@@ -45,6 +45,27 @@ import android.view.KeyEvent
  * 按 PlaybackState 的 updateTime 判暂停新旧（见 [isLockPaused]），灭屏前就手动暂停的不碰，
  * 连暂停时间都读不到的也不碰（宁欠勿违）。
  *
+ * ## 第 4 层：解锁视频刷新（UNLOCK_NUDGE，2026-12-08）
+ *
+ * 真机复现「贴边锁屏一段时间后回来有声音、画面冻结」抓到的证据链：锁屏全程音频
+ * STARTED、解码器 30fps 持续产帧（BufferQueueCore VideoFrameStats 在锁屏后期照样
+ * enqueued=60/2s），但解锁后画面停在旧帧。机理：锁屏时 ROM 隐藏 freeform 窗口
+ * （FREEFORM_SLEEP_PROBE reason=makeInvisible），第 1 层把伴随的 pause 拦掉让 activity
+ * 保持 RESUMED —— 这是续播的前提；但窗口隐藏对应用意味着 SurfaceView 的 surface 失效
+ * （与生命周期无关的独立回调），播放器的视频输出链路就此脱接，音频轨独立继续。解锁时
+ * surface 重建，正常流程 surface 重建总伴随 pause→resume 配对、app 按「回到前台」刷新
+ * 视频，而生命周期被拦住从没离开过前台 —— 没有任何一方触发视频重建。
+ *
+ * 处理：解锁完成后（USER_PRESENTED + 延时）对小窗名单里**音频全程没停**的会话
+ * （灭屏时 PLAYING 且此刻仍 PLAYING —— 正是视频冻结易发的那条路径）直发一对
+ * pause→play（间隔 300ms），强制播放器重建视频管线。等价于用户手动点一下暂停再播放，
+ * 直播会拉回实时画面。三个约束：
+ * - 只发会话命令（transportControls），不走系统媒体按键 —— 路由只到目标会话本身，
+ *   不会复现通道 3「拉起名单外 app」的事故；
+ * - 音频中途停过的不补刀（那是普通暂停，第 1~3 层的 play() 已完整恢复，画面随 play
+ *   一起回来）；
+ * - 锁屏不足 [MIN_LOCK_MS] 的短暂亮灭屏不触发（用户大概率还盯着画面，不需要打扰）。
+ *
  * 本类从 MeiWindow 解耦为独立模块「锁屏续播」（KeepPlay）时原样搬入：原版的
  * `RemotePrefs.lockAudioResume` 总开关已移除 —— 独立模块专为这一件事存在，无常开开关，
  * 想关就在 LSPosed 里停用本模块。
@@ -87,12 +108,22 @@ class FreeformLockAudio(
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, intent: Intent) {
-            if (intent.action != Intent.ACTION_SCREEN_OFF) return
-            // 记下灭屏时刻：续播判据以它为参照点，而不是以"检查时刻"倒推年龄（见 [isLockPaused]）。
-            screenOffAt = android.os.SystemClock.elapsedRealtime()
-            // t=0 抢查一次：锁屏动画初期任务可能还在列表里，抢到就更新最后已知缓存。
-            mainHandler.post { refreshWindows() }
-            mainHandler.postDelayed({ resumeMiniWindows("SCREEN_OFF") }, RESUME_DELAY_MS)
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    // 记下灭屏时刻：续播判据以它为参照点，而不是以"检查时刻"倒推年龄（见 [isLockPaused]）。
+                    screenOffAt = android.os.SystemClock.elapsedRealtime()
+                    // t=0 抢查一次：锁屏动画初期任务可能还在列表里，抢到就更新最后已知缓存。
+                    mainHandler.post { refreshWindows() }
+                    mainHandler.postDelayed({ resumeMiniWindows("SCREEN_OFF") }, RESUME_DELAY_MS)
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    // 解锁完成：小窗 surface 已重建、窗口重新可见。此时若小窗 app 的音频全程
+                    // 没停（灭屏时在播、此刻还在播），视频输出链路大概率已脱接（见类文档第 4 层）
+                    // —— 延后一拍发 pause→play 强制它重建。延时给窗口 relayout / surface 重建
+                    // 留时间，也避免和第 3 层的锁屏续播时间线（+5.5s 重试）重叠。
+                    mainHandler.postDelayed({ nudgePlayingAfterUnlock() }, UNLOCK_NUDGE_DELAY_MS)
+                }
+            }
         }
     }
 
@@ -172,6 +203,56 @@ class FreeformLockAudio(
         }, RETRY_DELAY_MS)
 
         if (resumed > 0) logger(Log.INFO, "LOCK_AUDIO_DISPATCHED reason=$reason n=$resumed", null)
+    }
+
+    // ------------------------------------------------- 第 4 层：解锁视频刷新
+
+    /** 是否已有一次 nudge 在执行（USER_PRESENTED 可能连发，防止 pause/play 交错）。 */
+    @Volatile
+    private var nudgeInFlight = false
+
+    /**
+     * 解锁后对小窗里「音频全程没停」的会话发 pause→play，强制重建视频管线（机理见类文档第 4 层）。
+     *
+     * 门槛（三条全过才发）：
+     * 1. 本轮锁屏时长 ≥ [MIN_LOCK_MS] —— 短暂亮灭屏不需要、也不该打扰；
+     * 2. 小窗名单非空；
+     * 3. 会话此刻 PLAYING（音频没断过 = 第 1~3 层全程没插手 = 视频脱接的易发路径）。
+     *    中途停过又被续播的（此刻 PAUSED 或刚由 play() 拉起）不碰。
+     */
+    private fun nudgePlayingAfterUnlock() {
+        val off = screenOffAt
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (off <= 0L || now - off < MIN_LOCK_MS) return
+        val want = runCatching { windowPackages().toHashSet() }.getOrElse { emptySet() }
+        if (want.isEmpty()) return
+        if (nudgeInFlight) return
+        runCatching {
+            val msm = context.getSystemService(MediaSessionManager::class.java) ?: return
+            // 现查活跃会话而非只用缓存：会话在播放中必然活跃，且直发只针对"正在播"的这条，
+            // 不会碰到同 app 其它（非活跃/停止）的会话。
+            val targets = msm.getActiveSessions(null as ComponentName?).filter {
+                it.packageName in want &&
+                    (it.playbackState?.state ?: -1) == PlaybackState.STATE_PLAYING
+            }
+            if (targets.isEmpty()) return
+            nudgeInFlight = true
+            val states = targets.joinToString { "${it.packageName}:${it.playbackState?.state}" }
+            // 先全量 pause（并发 pause 幂等），统一延后 play，避免交错。
+            for (ctrl in targets) runCatching { ctrl.transportControls.pause() }
+            logger(Log.INFO, "UNLOCK_NUDGE paused=[$states]", null)
+            mainHandler.postDelayed({
+                for (ctrl in targets) {
+                    val ok = runCatching { ctrl.transportControls.play() }.isSuccess
+                    logger(Log.INFO, "UNLOCK_NUDGE played pkg=${ctrl.packageName} ok=$ok", null)
+                }
+                nudgeInFlight = false
+                mainHandler.postDelayed({ verifyTracks("UNLOCK_NUDGE", 1) }, VERIFY_DELAY_MS)
+            }, NUDGE_GAP_MS)
+        }.onFailure {
+            nudgeInFlight = false
+            logger(Log.WARN, "UNLOCK_NUDGE_FAILED", it)
+        }
     }
 
     /**
@@ -305,7 +386,13 @@ class FreeformLockAudio(
         if (registered) return
         runCatching {
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            context.registerReceiver(receiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+            context.registerReceiver(
+                receiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_USER_PRESENT)
+                },
+            )
             registered = true
             logger(Log.INFO, "LOCK_AUDIO_STARTED", null)
         }.onFailure { logger(Log.WARN, "LOCK_AUDIO_REG_FAILED", it) }
@@ -362,5 +449,20 @@ class FreeformLockAudio(
 
         /** 灭屏之后才自停的（有的 app 慢一拍）：检查时刻（灭屏 +[RESUME_DELAY_MS]）再留 500ms。 */
         const val PAUSE_AFTER_SCREEN_OFF_MS = RESUME_DELAY_MS + 500L
+
+        /**
+         * 解锁后等窗口 relayout / surface 重建稳定，再发视频刷新（pause→play）。
+         * 太早：app 还没拿到新 surface，pause/play 落空；太晚：用户盯着冻结画面干等。
+         */
+        const val UNLOCK_NUDGE_DELAY_MS = 1000L
+
+        /** pause 与 play 的间隔：给播放器走完「停流→释放输出」的时间，300ms 够抖音停流。 */
+        const val NUDGE_GAP_MS = 300L
+
+        /**
+         * 锁屏不足 10s 的短暂亮灭屏不触发视频刷新：画面大概率没脱接（短视频/直播的播放器
+         * 还撑得住），而每次解锁都打断 0.3s 音频太吵。
+         */
+        const val MIN_LOCK_MS = 10_000L
     }
 }
